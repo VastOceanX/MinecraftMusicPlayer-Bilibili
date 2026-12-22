@@ -1,0 +1,452 @@
+package com.junhsiun.musicplayer.client;
+
+import com.junhsiun.musicplayer.MusicPlayerMod;
+import com.junhsiun.musicplayer.audio.M4sAacDecoder;
+import com.junhsiun.musicplayer.network.MusicControlPayload;
+import com.junhsiun.musicplayer.network.MusicPlaybackReportPayload;
+import com.junhsiun.musicplayer.util.HttpClientFactory;
+import com.junhsiun.musicplayer.util.MediaFormatUtil;
+import com.junhsiun.musicplayer.util.Messages;
+import javazoom.jl.decoder.JavaLayerException;
+import javazoom.jl.player.AudioDeviceBase;
+import javazoom.jl.player.Player;
+import okhttp3.Call;
+import net.fabricmc.fabric.api.client.networking.v1.ClientPlayNetworking;
+import net.minecraft.client.Minecraft;
+import net.minecraft.sounds.SoundSource;
+import okhttp3.OkHttpClient;
+import okhttp3.Request;
+import okhttp3.Response;
+import okhttp3.ResponseBody;
+
+import javax.sound.sampled.AudioFormat;
+import javax.sound.sampled.AudioSystem;
+import javax.sound.sampled.DataLine;
+import javax.sound.sampled.FloatControl;
+import javax.sound.sampled.Line;
+import javax.sound.sampled.LineUnavailableException;
+import javax.sound.sampled.SourceDataLine;
+import java.io.BufferedInputStream;
+import java.io.IOException;
+import java.io.InputStream;
+import java.util.List;
+
+public final class ClientMusicController {
+    private static final ClientMusicController INSTANCE = new ClientMusicController();
+
+    private final BackgroundMusicAudioDevice audioDevice = new BackgroundMusicAudioDevice();
+    private volatile Player player;
+    private volatile Thread playbackThread;
+    private volatile Call activeCall;
+    private String currentTrackId = "";
+    private volatile boolean backgroundMusicPlaying;
+    private long lastPositionReportTime;
+
+    private ClientMusicController() {
+    }
+
+    public static ClientMusicController getInstance() {
+        return INSTANCE;
+    }
+
+    public boolean isBackgroundMusicPlaying() {
+        return backgroundMusicPlaying;
+    }
+
+    public void tick() {
+        if (!backgroundMusicPlaying || currentTrackId.isBlank() || player == null) return;
+        long now = System.currentTimeMillis();
+        if (now - lastPositionReportTime < 2000) return;
+        lastPositionReportTime = now;
+        try {
+            int pos = audioDevice.getPosition();
+            if (pos > 0) {
+                ClientPlayNetworking.send(MusicPlaybackReportPayload.position(pos, currentTrackId));
+            }
+        } catch (Exception ignored) {
+        }
+    }
+
+    public void handle(MusicControlPayload payload) {
+        switch (payload.action()) {
+            case "play" -> play(payload.trackId(), payload.urls(), payload.title(), payload.subtitle(), payload.offsetMillis());
+            case "stop" -> stop(payload.message());
+            default -> MusicPlayerMod.LOGGER.warn("未知的音乐控制动作: {}", payload.action());
+        }
+    }
+
+    public synchronized void stop(String reason) {
+        if (player != null) {
+            player.close();
+            player = null;
+        }
+        Call call = activeCall;
+        activeCall = null;
+        if (call != null) {
+            call.cancel();
+        }
+        if (playbackThread != null) {
+            playbackThread.interrupt();
+            playbackThread = null;
+        }
+        audioDevice.reset();
+        currentTrackId = "";
+        backgroundMusicPlaying = false;
+        lastPositionReportTime = 0L;
+        if (reason != null && !reason.isBlank()) {
+            MusicPlayerMod.LOGGER.info("客户端已停止播放: {}", reason);
+        }
+    }
+
+    private synchronized void play(String trackId, List<String> urls, String title, String subtitle, long offsetMillis) {
+        stop(null);
+        currentTrackId = trackId == null ? "" : trackId;
+        Minecraft minecraft = Minecraft.getInstance();
+        if (minecraft != null && minecraft.getMusicManager() != null) {
+            minecraft.getMusicManager().stopPlaying();
+        }
+        backgroundMusicPlaying = true;
+        audioDevice.setSeekPosition(offsetMillis);
+        playbackThread = new Thread(() -> playWithFallback(urls, currentTrackId, title, subtitle), "musicplayer-client-playback");
+        playbackThread.setDaemon(true);
+        playbackThread.start();
+    }
+
+    private void playWithFallback(List<String> urls, String trackId, String title, String subtitle) {
+        if (urls == null || urls.isEmpty()) {
+            MusicPlayerMod.LOGGER.warn("没有可用的播放源: {} - {}", title, subtitle);
+            reportFailed(trackId, "没有可用的播放源");
+            return;
+        }
+
+        Exception lastException = null;
+        for (int index = 0; index < urls.size(); index++) {
+            if (Thread.currentThread().isInterrupted()) {
+                return;
+            }
+
+            String url = urls.get(index);
+            if (MediaFormatUtil.isM4sAacPlayable(url)) {
+                try {
+                    MusicPlayerMod.LOGGER.debug("开始尝试 AAC 播放源 {}/{}: {} - {}", index + 1, urls.size(), title, Messages.sanitizeForLog(url));
+                    playAacSingle(url, title, subtitle);
+                    if (!Thread.currentThread().isInterrupted()) {
+                        reportEnded(trackId);
+                    }
+                    return;
+                } catch (Exception exception) {
+                    if (Thread.currentThread().isInterrupted()) {
+                        return;
+                    }
+                    lastException = exception;
+                    MusicPlayerMod.LOGGER.warn("AAC 播放源失败，尝试下一个源: {}", Messages.sanitizeForLog(url), exception);
+                    continue;
+                }
+            }
+            // JLayer 只能解码 MP3：跳过已知的 FLAC 等其它格式，避免解码必然失败。
+            if (!MediaFormatUtil.isJlayerPlayable(url)) {
+                MusicPlayerMod.LOGGER.debug("跳过 JLayer 无法解码的播放源 {}/{}: {}", index + 1, urls.size(), Messages.sanitizeForLog(url));
+                continue;
+            }
+            try {
+                MusicPlayerMod.LOGGER.debug("开始尝试播放源 {}/{}: {} - {}", index + 1, urls.size(), title, Messages.sanitizeForLog(url));
+                playSingle(url, title, subtitle);
+                if (!Thread.currentThread().isInterrupted()) {
+                    reportEnded(trackId);
+                }
+                return;
+            } catch (Exception exception) {
+                if (Thread.currentThread().isInterrupted()) {
+                    return;
+                }
+                lastException = exception;
+                MusicPlayerMod.LOGGER.warn("播放源失败，尝试下一个源: {}", Messages.sanitizeForLog(url), exception);
+            }
+        }
+
+        MusicPlayerMod.LOGGER.warn("所有播放源都不可用: {} - {}", title, subtitle, lastException);
+        reportFailed(trackId, lastException == null ? "所有播放源都不可用" : lastException.getMessage());
+    }
+
+    private void playSingle(String url, String title, String subtitle) throws IOException, JavaLayerException {
+        OkHttpClient client = HttpClientFactory.createStreaming();
+        Request request = new Request.Builder()
+                .url(url)
+                .header("User-Agent", "MinecraftMusicPlayer/2.0")
+                .get()
+                .build();
+
+        Call call = client.newCall(request);
+        activeCall = call;
+        try (Response response = call.execute()) {
+            if (!response.isSuccessful()) {
+                throw new IOException("HTTP " + response.code());
+            }
+            ResponseBody body = response.body();
+            if (body == null) {
+                throw new IOException("空响应体");
+            }
+            audioDevice.reset();
+            // 直接把网络响应流交给 JLayer，边读取 MP3 边解码，不再等完整文件下载。
+            try (InputStream inputStream = new BufferedInputStream(body.byteStream(), 64 * 1024)) {
+                Player currentPlayer = new Player(inputStream, audioDevice);
+                synchronized (this) {
+                    if (Thread.currentThread().isInterrupted()) {
+                        currentPlayer.close();
+                        return;
+                    }
+                    player = currentPlayer;
+                }
+                MusicPlayerMod.LOGGER.info("开始播放: {} - {}", title, subtitle);
+                currentPlayer.play();
+            }
+        } finally {
+            if (activeCall == call) {
+                activeCall = null;
+            }
+            synchronized (this) {
+                player = null;
+                if (Thread.currentThread() == playbackThread) {
+                    playbackThread = null;
+                    backgroundMusicPlaying = false;
+                }
+            }
+        }
+    }
+
+    private void playAacSingle(String url, String title, String subtitle) throws IOException {
+        OkHttpClient client = HttpClientFactory.createStreaming();
+        Request request = new Request.Builder()
+                .url(url)
+                .header("User-Agent", "MinecraftMusicPlayer/2.0")
+                .get()
+                .build();
+
+        Call call = client.newCall(request);
+        activeCall = call;
+        try (Response response = call.execute()) {
+            if (!response.isSuccessful()) {
+                throw new IOException("HTTP " + response.code());
+            }
+            ResponseBody body = response.body();
+            if (body == null) {
+                throw new IOException("空响应体");
+            }
+
+            audioDevice.reset();
+            try (InputStream inputStream = new BufferedInputStream(body.byteStream(), 64 * 1024)) {
+                MusicPlayerMod.LOGGER.info("开始流式播放(AAC): {} - {}", title, subtitle);
+                M4sAacDecoder.decode(inputStream, (pcm, length, sampleRate, channels) -> {
+                    if (Thread.currentThread().isInterrupted()) {
+                        throw new IOException("播放已停止");
+                    }
+                    try {
+                        audioDevice.writePcm(pcm, length, sampleRate, channels);
+                    } catch (JavaLayerException exception) {
+                        throw new IOException("无法输出 AAC 音频", exception);
+                    }
+                });
+                if (!Thread.currentThread().isInterrupted()) {
+                    audioDevice.finishStreamingPcm();
+                }
+            } finally {
+                synchronized (this) {
+                    player = null;
+                    if (Thread.currentThread() == playbackThread) {
+                        playbackThread = null;
+                        backgroundMusicPlaying = false;
+                    }
+                }
+            }
+        } finally {
+            if (activeCall == call) {
+                activeCall = null;
+            }
+        }
+    }
+
+    private void reportEnded(String trackId) {
+        if (trackId == null || trackId.isBlank()) {
+            return;
+        }
+        ClientPlayNetworking.send(MusicPlaybackReportPayload.ended(trackId));
+    }
+
+    private void reportFailed(String trackId, String message) {
+        if (trackId == null || trackId.isBlank()) {
+            return;
+        }
+        ClientPlayNetworking.send(MusicPlaybackReportPayload.failed(trackId, message));
+    }
+
+    private static final class BackgroundMusicAudioDevice extends AudioDeviceBase {
+        private static final double FADE_OUT_STEP = 0.1D;
+        private static final double FADE_IN_STEP = 0.02D;
+
+        private SourceDataLine sourceLine;
+        private AudioFormat audioFormat;
+        private byte[] byteBuffer;
+        private FloatControl gainControl;
+        private double jukeboxFadeVolume = 1.0D;
+        private long seekPositionMillis;
+        private long decodedMillis;
+
+        private void setSeekPosition(long millis) {
+            this.seekPositionMillis = millis;
+            this.decodedMillis = 0L;
+        }
+
+        private void reset() {
+            if (sourceLine != null) {
+                sourceLine.flush();
+                sourceLine.stop();
+                sourceLine.close();
+                sourceLine = null;
+            }
+            gainControl = null;
+            audioFormat = null;
+            jukeboxFadeVolume = 1.0D;
+        }
+
+        @Override
+        protected void openImpl() {
+        }
+
+        @Override
+        protected void writeImpl(short[] samples, int offs, int len) throws JavaLayerException {
+            if (sourceLine == null) {
+                createSource();
+            }
+            updateVolume();
+            if (seekPositionMillis > 0L) {
+                float sampleRate = audioFormat.getSampleRate();
+                int channels = audioFormat.getChannels();
+                float frameMillis = (float) (len / channels) / sampleRate * 1000.0f;
+                decodedMillis += (long) frameMillis;
+                if (decodedMillis < seekPositionMillis) {
+                    return;
+                }
+                seekPositionMillis = 0L;
+            }
+            byte[] buffer = getByteArray(len * 2);
+            int index = 0;
+            for (int i = offs; i < offs + len; i++) {
+                short sample = samples[i];
+                buffer[index++] = (byte) sample;
+                buffer[index++] = (byte) (sample >>> 8);
+            }
+            sourceLine.write(buffer, 0, index);
+        }
+
+        /** 写入 16 位、有符号、小端 PCM；网络读取会随着音频设备的播放背压而暂停。 */
+        private synchronized void writePcm(byte[] pcm, int length, int sampleRate, int channels) throws JavaLayerException {
+            if (sourceLine == null) {
+                audioFormat = new AudioFormat(sampleRate, 16, channels, true, false);
+                openSource();
+            }
+            updateVolume();
+            if (seekPositionMillis > 0L) {
+                float frameMillis = (float) (length / (2 * channels)) / sampleRate * 1000.0f;
+                decodedMillis += (long) frameMillis;
+                if (decodedMillis < seekPositionMillis) {
+                    return;
+                }
+                seekPositionMillis = 0L;
+            }
+            sourceLine.write(pcm, 0, length);
+        }
+
+        private synchronized void finishStreamingPcm() {
+            if (sourceLine != null) {
+                sourceLine.drain();
+            }
+            reset();
+        }
+
+        private void createSource() throws JavaLayerException {
+            audioFormat = new AudioFormat(
+                    getDecoder().getOutputFrequency(),
+                    16,
+                    getDecoder().getOutputChannels(),
+                    true,
+                    false
+            );
+            openSource();
+        }
+
+        private void openSource() throws JavaLayerException {
+            DataLine.Info lineInfo = new DataLine.Info(SourceDataLine.class, audioFormat);
+            try {
+                Line line = AudioSystem.getLine(lineInfo);
+                if (line instanceof SourceDataLine dataLine) {
+                    sourceLine = dataLine;
+                    sourceLine.open(audioFormat);
+                    if (sourceLine.isControlSupported(FloatControl.Type.MASTER_GAIN)) {
+                        javax.sound.sampled.Control ctrl = sourceLine.getControl(FloatControl.Type.MASTER_GAIN);
+                        if (ctrl instanceof FloatControl fc) gainControl = fc;
+                    }
+                    sourceLine.start();
+                }
+            } catch (LineUnavailableException | RuntimeException | LinkageError exception) {
+                throw new JavaLayerException("Unable to open audio line for background music", exception);
+            }
+        }
+
+        @Override
+        protected void flushImpl() {
+            if (sourceLine != null) {
+                sourceLine.drain();
+            }
+        }
+
+        @Override
+        protected void closeImpl() {
+            if (sourceLine != null) {
+                sourceLine.flush();
+                sourceLine.stop();
+                sourceLine.close();
+                sourceLine = null;
+            }
+        }
+
+        @Override
+        public int getPosition() {
+            return sourceLine == null ? 0 : (int) (sourceLine.getMicrosecondPosition() / 1000L);
+        }
+
+        private byte[] getByteArray(int length) {
+            if (byteBuffer == null || byteBuffer.length < length) {
+                byteBuffer = new byte[length];
+            }
+            return byteBuffer;
+        }
+
+        private void updateVolume() {
+            if (gainControl == null) {
+                return;
+            }
+            Minecraft minecraft = Minecraft.getInstance();
+            float musicVolume = minecraft.options.getSoundSourceVolume(SoundSource.MUSIC);
+            float masterVolume = minecraft.options.getSoundSourceVolume(SoundSource.MASTER);
+            double baseVolume = Math.max(0.0D, masterVolume * musicVolume);
+            if (baseVolume <= 0.0001D) {
+                gainControl.setValue(gainControl.getMinimum());
+                return;
+            }
+            boolean nearJukebox = ClientJukeboxController.getInstance().isPlayerNearAnyActiveJukebox();
+            if (nearJukebox) {
+                jukeboxFadeVolume = Math.max(0.0D, jukeboxFadeVolume - FADE_OUT_STEP);
+            } else {
+                jukeboxFadeVolume = Math.min(1.0D, jukeboxFadeVolume + FADE_IN_STEP);
+            }
+            double finalVolume = baseVolume * jukeboxFadeVolume;
+            if (finalVolume <= 0.0001D) {
+                gainControl.setValue(gainControl.getMinimum());
+                return;
+            }
+            float decibel = (float) (20.0D * Math.log10(finalVolume));
+            decibel = Math.max(gainControl.getMinimum(), Math.min(0.0F, decibel));
+            gainControl.setValue(decibel);
+        }
+    }
+}

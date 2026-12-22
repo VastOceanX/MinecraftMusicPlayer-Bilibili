@@ -1,0 +1,20 @@
+# 更新日志
+
+本仓库是基于 [xjuunn/MinecraftMusicPlayer](https://github.com/xjuunn/MinecraftMusicPlayer) 的修改版，以下仅记录修改版新增的内容。
+
+## 2.3.0
+
+- Bilibili 搜索与点歌：新增 `/music bili <关键词>`，结果可点击点歌。
+- 手动输入 BV 号：`/music bili <BV号>` 或 `/music bili play <BV号>`。
+- Bilibili 搜索翻页：`/music bili <关键词> page <页码>`，结果下方提供上一页、下一页和跳转按钮。
+- Bilibili 音质：请求 `br=192`，自建网关映射到 `high` 档（音频流 30280）。
+- 新增 Bilibili AAC `.m4s` 流式解码：使用 JAAD，边接收边解码，不等待整首下载。
+- 修复流式播放：音频请求不再使用贯穿整首歌的 30 秒总超时。
+- 修复离开再进入世界后搜索线程池已关闭的问题。
+- 新增配置项 `bilibiliApiBaseUrl` 和管理员命令 `/music config set bilibiliBaseUrl <地址>`，可切换 GDStudio 或自建兼容网关。
+- 新增 `deploy/bilibili-music-gateway`：基于 `bilibili-music-api@0.2.2` 的本地 Docker 网关，提供搜索、取音频地址、Range 音频代理和 `/api.php` 兼容入口。
+- 文档迁移：补充本地网关、Nginx、TLS、内网穿透和专用服务器部署说明。
+
+## 历史基线
+
+- `2.3.0` 之前的本地基线版本为 `2.2.0`，原有网易云搜索、歌单、播客、歌词、唱片机等功能保持不变。

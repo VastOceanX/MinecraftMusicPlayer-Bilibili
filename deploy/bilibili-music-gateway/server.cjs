@@ -1,0 +1,489 @@
+'use strict';
+
+const http = require('node:http');
+const https = require('node:https');
+const { URL } = require('node:url');
+const bilibiliMusic = require('bilibili-music-api');
+
+function envInt(name, fallback, min, max) {
+  const raw = process.env[name];
+  if (raw === undefined || raw === '') return fallback;
+  const value = Number(raw);
+  if (!Number.isSafeInteger(value) || value < min || value > max) {
+    throw new Error(`${name} must be an integer between ${min} and ${max}`);
+  }
+  return value;
+}
+
+const PORT = envInt('PORT', 8080, 1, 65535);
+const HOST = process.env.HOST || '0.0.0.0';
+const SEARCH_TIMEOUT_MS = envInt('SEARCH_TIMEOUT_MS', 15000, 1000, 120000);
+const RESOLVE_TIMEOUT_MS = envInt('RESOLVE_TIMEOUT_MS', 30000, 1000, 120000);
+const UPSTREAM_STREAM_TIMEOUT_MS = envInt('UPSTREAM_STREAM_TIMEOUT_MS', 30000, 1000, 300000);
+const SEARCH_CACHE_TTL_MS = envInt('SEARCH_CACHE_TTL_MS', 300000, 0, 3600000);
+const MEDIA_CACHE_TTL_MS = envInt('MEDIA_CACHE_TTL_MS', 120000, 0, 1800000);
+const API_TOKEN = process.env.BILI_API_TOKEN || '';
+const BVID_PATTERN = /^[Bb][Vv][0-9A-Za-z]{10}$/;
+const MAX_CACHE_ENTRIES = 200;
+const QUALITY_BR = { low: 64, standard: 128, high: 192 };
+
+let PUBLIC_BASE_URL = '';
+if (process.env.PUBLIC_BASE_URL) {
+  const parsed = new URL(process.env.PUBLIC_BASE_URL);
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+    throw new Error('PUBLIC_BASE_URL must use http or https');
+  }
+  PUBLIC_BASE_URL = parsed.toString().replace(/\/+$/, '');
+}
+
+const searchCache = new Map();
+const mediaCache = new Map();
+const inflight = new Map();
+
+function httpError(statusCode, message) {
+  const error = new Error(message);
+  error.statusCode = statusCode;
+  return error;
+}
+
+function log(level, message, detail) {
+  const suffix = detail ? ` ${detail}` : '';
+  console.log(`${new Date().toISOString()} ${level} ${message}${suffix}`);
+}
+
+function isBvid(value) {
+  return typeof value === 'string' && BVID_PATTERN.test(value);
+}
+
+function cacheGet(cache, key) {
+  const entry = cache.get(key);
+  if (!entry) return null;
+  if (entry.expiresAt <= Date.now()) {
+    cache.delete(key);
+    return null;
+  }
+  cache.delete(key);
+  cache.set(key, entry);
+  return entry.value;
+}
+
+function cacheSet(cache, key, value, ttlMs) {
+  if (ttlMs <= 0) return;
+  cache.delete(key);
+  cache.set(key, { value, expiresAt: Date.now() + ttlMs });
+  while (cache.size > MAX_CACHE_ENTRIES) {
+    cache.delete(cache.keys().next().value);
+  }
+}
+
+function withTimeout(promise, timeoutMs, message) {
+  let timer;
+  const timeout = new Promise((resolve, reject) => {
+    timer = setTimeout(() => {
+      const error = new Error(message);
+      error.statusCode = 504;
+      reject(error);
+    }, timeoutMs);
+  });
+  return Promise.race([promise, timeout]).finally(() => clearTimeout(timer));
+}
+
+async function coalesce(key, action) {
+  const existing = inflight.get(key);
+  if (existing) return existing;
+  const pending = Promise.resolve().then(action);
+  inflight.set(key, pending);
+  try {
+    return await pending;
+  } finally {
+    if (inflight.get(key) === pending) inflight.delete(key);
+  }
+}
+
+function normalizeArtwork(value) {
+  if (typeof value !== 'string' || !value.trim()) return '';
+  const trimmed = value.trim();
+  if (trimmed.startsWith('//')) return `https:${trimmed}`;
+  if (trimmed.startsWith('http://')) return `https://${trimmed.slice('http://'.length)}`;
+  return trimmed;
+}
+
+function normalizeSearchItem(item) {
+  if (!item || !isBvid(item.bvid)) return null;
+  const id = item.bvid;
+  const title = typeof item.title === 'string' ? item.title.trim() : '';
+  const artist = typeof item.artist === 'string' ? item.artist.trim() : '';
+  const duration = Number(item.duration);
+  return {
+    id,
+    title: title || id,
+    artist,
+    durationSeconds: Number.isFinite(duration) && duration > 0 ? Math.round(duration) : 0,
+    coverUrl: normalizeArtwork(item.artwork),
+  };
+}
+
+async function searchBilibili(keyword, page) {
+  const normalized = String(keyword || '').replace(/\s+/g, ' ').trim();
+  if (!normalized) throw httpError(400, 'Missing keyword');
+  if (normalized.length > 200) throw httpError(400, 'Keyword is too long');
+  const safePage = Number.isSafeInteger(page) && page > 0 ? Math.min(page, 100) : 1;
+  const cacheKey = `${safePage}:${normalized}`;
+  const cached = cacheGet(searchCache, cacheKey);
+  if (cached) return cached;
+
+  const result = await coalesce(`search:${cacheKey}`, async () => {
+    const raw = await withTimeout(
+      bilibiliMusic.search(normalized, safePage, 'music'),
+      SEARCH_TIMEOUT_MS,
+      'Bilibili search timed out',
+    );
+    if (!raw || !Array.isArray(raw.data)) {
+      throw httpError(502, 'Bilibili returned an unexpected search response');
+    }
+    const items = raw.data.map(normalizeSearchItem).filter(Boolean);
+    cacheSet(searchCache, cacheKey, items, SEARCH_CACHE_TTL_MS);
+    log('INFO', `search keyword=${JSON.stringify(normalized)} page=${safePage} results=${items.length}`);
+    return items;
+  });
+  return result;
+}
+
+function qualityFromBr(raw) {
+  if (raw === null || raw === undefined || raw === '') return 'standard';
+  const text = String(raw).trim().toLowerCase();
+  if (text === 'low' || text === 'standard' || text === 'high') return text;
+  if (text === 'super') return 'high';
+  const numeric = Number(text);
+  if (!Number.isFinite(numeric)) return 'standard';
+  if (numeric <= 96) return 'low';
+  if (numeric <= 160) return 'standard';
+  return 'high';
+}
+
+function qualityFromName(raw) {
+  const value = String(raw || 'standard').trim().toLowerCase();
+  if (value === 'low' || value === 'standard' || value === 'high') return value;
+  if (value === 'super') return 'high';
+  throw httpError(400, 'quality must be low, standard, or high');
+}
+
+async function resolveMedia(bvid, quality, refresh) {
+  const cacheKey = `${bvid}:${quality}`;
+  if (!refresh) {
+    const cached = cacheGet(mediaCache, cacheKey);
+    if (cached) return cached;
+  }
+  const media = await coalesce(`media:${cacheKey}`, async () => {
+    const source = await withTimeout(
+      bilibiliMusic.getMediaSource({ bvid }, quality),
+      RESOLVE_TIMEOUT_MS,
+      'Bilibili audio URL resolution timed out',
+    );
+    if (!source || typeof source.url !== 'string' || !source.url) {
+      throw httpError(502, 'Bilibili did not return an audio URL');
+    }
+    const parsed = new URL(source.url);
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+      throw httpError(502, 'Bilibili returned an unsupported audio URL');
+    }
+    const headers = {};
+    for (const [key, value] of Object.entries(source.headers || {})) {
+      if (typeof value === 'string' || typeof value === 'number') {
+        headers[key.toLowerCase()] = String(value);
+      }
+    }
+    cacheSet(mediaCache, cacheKey, { url: parsed.toString(), headers }, MEDIA_CACHE_TTL_MS);
+    log('INFO', `resolved bvid=${bvid} quality=${quality} cdn=${parsed.hostname}`);
+    return { url: parsed.toString(), headers };
+  });
+  return media;
+}
+
+function isAuthorized(req, urlObj) {
+  if (!API_TOKEN) return true;
+  if (req.headers.authorization === `Bearer ${API_TOKEN}`) return true;
+  if (req.headers['x-api-key'] === API_TOKEN) return true;
+  return urlObj.searchParams.get('key') === API_TOKEN;
+}
+
+function publicBaseUrl(req) {
+  if (PUBLIC_BASE_URL) return PUBLIC_BASE_URL;
+  const forwardedProto = String(req.headers['x-forwarded-proto'] || '').split(',')[0].trim();
+  const forwardedHost = String(req.headers['x-forwarded-host'] || '').split(',')[0].trim();
+  const protocol = forwardedProto === 'https' ? 'https' : 'http';
+  const host = forwardedHost || req.headers.host || `127.0.0.1:${PORT}`;
+  return `${protocol}://${host}`;
+}
+
+function buildStreamUrl(req, bvid, quality) {
+  const url = new URL(`${publicBaseUrl(req)}/stream/${bvid}.m4s`);
+  url.searchParams.set('quality', quality);
+  if (API_TOKEN) url.searchParams.set('key', API_TOKEN);
+  return url.toString();
+}
+
+function sendJson(res, statusCode, payload) {
+  const body = JSON.stringify(payload);
+  res.writeHead(statusCode, {
+    'Content-Type': 'application/json; charset=utf-8',
+    'Content-Length': Buffer.byteLength(body),
+    'Cache-Control': 'no-store',
+    'X-Content-Type-Options': 'nosniff',
+  });
+  res.end(body);
+}
+
+function sendError(res, error, logContext) {
+  const statusCode = Number.isInteger(error && error.statusCode) ? error.statusCode : 500;
+  if (statusCode >= 500) {
+    log('ERROR', logContext, error && error.message ? error.message : String(error));
+  } else {
+    log('WARN', logContext, error && error.message ? error.message : String(error));
+  }
+  if (res.headersSent) {
+    res.destroy();
+    return;
+  }
+  sendJson(res, statusCode, { error: statusCode === 504 ? 'upstream timeout' : (error.message || 'Internal error') });
+}
+
+function toGdSearchItem(item) {
+  return {
+    id: item.id,
+    name: item.title,
+    artist: item.artist ? [item.artist] : [],
+    album: '',
+    pic_id: item.coverUrl,
+    url_id: item.id,
+    lyric_id: item.id,
+    source: 'bilibili',
+    from: 'local-bilibili',
+    duration: item.durationSeconds,
+  };
+}
+
+function upstreamHeaders(media) {
+  const headers = { ...media.headers };
+  delete headers.host;
+  delete headers.connection;
+  headers['accept-encoding'] = 'identity';
+  return headers;
+}
+
+function requestUpstream(url, headers, redirectsLeft = 3) {
+  return new Promise((resolve, reject) => {
+    const transport = url.protocol === 'https:' ? https : http;
+    const upstreamReq = transport.request(url, { method: 'GET', headers }, (upstreamRes) => {
+      const location = upstreamRes.headers.location;
+      if (location && [301, 302, 303, 307, 308].includes(upstreamRes.statusCode)) {
+        upstreamRes.resume();
+        if (redirectsLeft <= 0) {
+          reject(httpError(502, 'Too many audio CDN redirects'));
+          return;
+        }
+        let next;
+        try {
+          next = new URL(location, url);
+          if (next.protocol !== 'http:' && next.protocol !== 'https:') {
+            throw new Error('Unsupported redirect protocol');
+          }
+        } catch (error) {
+          reject(httpError(502, 'Invalid audio CDN redirect'));
+          return;
+        }
+        resolve(requestUpstream(next, headers, redirectsLeft - 1));
+        return;
+      }
+      resolve({ upstreamReq, upstreamRes });
+    });
+    upstreamReq.setTimeout(UPSTREAM_STREAM_TIMEOUT_MS, () => {
+      upstreamReq.destroy(httpError(504, 'Audio CDN timed out'));
+    });
+    upstreamReq.on('error', reject);
+    upstreamReq.end();
+  });
+}
+
+async function proxyAudio(req, res, bvid, quality) {
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    const media = await resolveMedia(bvid, quality, attempt > 0);
+    const headers = upstreamHeaders(media);
+    if (req.headers.range) headers.range = req.headers.range;
+
+    const { upstreamReq, upstreamRes } = await requestUpstream(new URL(media.url), headers);
+    const statusCode = upstreamRes.statusCode || 502;
+    if (attempt === 0 && [403, 404, 410].includes(statusCode)) {
+      upstreamRes.resume();
+      mediaCache.delete(`${bvid}:${quality}`);
+      log('WARN', `audio CDN returned ${statusCode}, refreshing bvid=${bvid}`);
+      continue;
+    }
+
+    const responseHeaders = { 'Cache-Control': 'no-store', 'Accept-Ranges': 'bytes' };
+    for (const name of ['content-type', 'content-length', 'content-range', 'etag', 'last-modified']) {
+      if (upstreamRes.headers[name] !== undefined) responseHeaders[name] = upstreamRes.headers[name];
+    }
+    res.writeHead(statusCode, responseHeaders);
+    if (req.method === 'HEAD') {
+      upstreamRes.resume();
+      res.end();
+      return;
+    }
+
+    const abortUpstream = () => {
+      if (!res.writableEnded) upstreamReq.destroy();
+    };
+    res.once('close', abortUpstream);
+    upstreamRes.once('error', () => res.destroy());
+    res.once('finish', () => res.off('close', abortUpstream));
+    upstreamRes.pipe(res);
+    return;
+  }
+}
+
+function requireAuth(req, res, urlObj) {
+  if (isAuthorized(req, urlObj)) return true;
+  sendJson(res, 401, { error: 'Unauthorized' });
+  return false;
+}
+
+async function handleRequest(req, res) {
+  const urlObj = new URL(req.url || '/', 'http://localhost');
+  const pathname = urlObj.pathname;
+  if (pathname === '/') {
+    sendJson(res, 200, {
+      service: 'local-bilibili-music-gateway',
+      upstream: 'bilibili',
+      endpoints: ['/health', '/api/search', '/api/resolve', '/stream/<BVID>.m4s', '/api.php'],
+    });
+    return;
+  }
+  if (pathname === '/health' || pathname === '/api/health') {
+    sendJson(res, 200, { status: 'ok', service: 'local-bilibili-music-gateway' });
+    return;
+  }
+  if (req.method !== 'GET' && req.method !== 'HEAD') {
+    res.setHeader('Allow', 'GET, HEAD');
+    sendJson(res, 405, { error: 'Method not allowed' });
+    return;
+  }
+  if (!requireAuth(req, res, urlObj)) return;
+
+  if (pathname === '/api.php') {
+    const type = urlObj.searchParams.get('types') || '';
+    const source = urlObj.searchParams.get('source') || 'bilibili';
+    if (source !== 'bilibili') {
+      sendJson(res, 400, { error: 'Only source=bilibili is supported' });
+      return;
+    }
+    if (type === 'search') {
+      const keyword = urlObj.searchParams.get('name') || '';
+      const page = Number.parseInt(urlObj.searchParams.get('pages') || '1', 10);
+      const count = Math.min(20, Math.max(1, Number.parseInt(urlObj.searchParams.get('count') || '20', 10) || 20));
+      try {
+        const items = await searchBilibili(keyword, page);
+        sendJson(res, 200, items.slice(0, count).map(toGdSearchItem));
+      } catch (error) {
+        sendError(res, error, 'GD-compatible search failed:');
+      }
+      return;
+    }
+    if (type === 'url') {
+      const id = urlObj.searchParams.get('id') || '';
+      if (!isBvid(id)) {
+        sendJson(res, 200, { url: '', br: -1, size: 0, from: 'local-bilibili' });
+        return;
+      }
+      const quality = qualityFromBr(urlObj.searchParams.get('br'));
+      try {
+        await resolveMedia(id, quality, false);
+        sendJson(res, 200, {
+          url: buildStreamUrl(req, id, quality),
+          br: QUALITY_BR[quality],
+          size: 0,
+          from: 'local-bilibili',
+        });
+      } catch (error) {
+        log('WARN', `audio resolution failed for ${id}:`, error && error.message ? error.message : String(error));
+        sendJson(res, 200, { url: '', br: -1, size: 0, from: 'local-bilibili' });
+      }
+      return;
+    }
+    sendJson(res, 400, { error: 'types must be search or url' });
+    return;
+  }
+
+  if (pathname === '/api/search') {
+    const keyword = urlObj.searchParams.get('keyword') || urlObj.searchParams.get('name') || '';
+    const page = Number.parseInt(urlObj.searchParams.get('page') || '1', 10);
+    const count = Math.min(20, Math.max(1, Number.parseInt(urlObj.searchParams.get('count') || '8', 10) || 8));
+    try {
+      const items = await searchBilibili(keyword, page);
+      sendJson(res, 200, { keyword: keyword.trim(), page: Number.isSafeInteger(page) && page > 0 ? page : 1, count: Math.min(count, items.length), totalReturned: items.length, list: items.slice(0, count) });
+    } catch (error) {
+      sendError(res, error, 'Search API failed:');
+    }
+    return;
+  }
+
+  if (pathname === '/api/resolve') {
+    const bvid = urlObj.searchParams.get('bvid') || '';
+    if (!isBvid(bvid)) {
+      sendError(res, httpError(400, 'bvid must be a valid BV ID'), 'Resolve API rejected input:');
+      return;
+    }
+    try {
+      const quality = qualityFromName(urlObj.searchParams.get('quality') || 'standard');
+      const media = await resolveMedia(bvid, quality, false);
+      sendJson(res, 200, { bvid, quality, streamUrl: buildStreamUrl(req, bvid, quality), upstreamHost: new URL(media.url).hostname });
+    } catch (error) {
+      sendError(res, error, 'Resolve API failed:');
+    }
+    return;
+  }
+
+  const streamMatch = /^\/stream\/([^/]+)\.m4s$/.exec(pathname);
+  if (streamMatch) {
+    let bvid;
+    try {
+      bvid = decodeURIComponent(streamMatch[1]);
+    } catch {
+      sendError(res, httpError(400, 'Invalid BV ID encoding'), 'Stream API rejected input:');
+      return;
+    }
+    if (!isBvid(bvid)) {
+      sendError(res, httpError(400, 'bvid must be a valid BV ID'), 'Stream API rejected input:');
+      return;
+    }
+    try {
+      const quality = qualityFromName(urlObj.searchParams.get('quality') || 'standard');
+      await proxyAudio(req, res, bvid, quality);
+    } catch (error) {
+      sendError(res, error, `Audio proxy failed for ${bvid}:`);
+    }
+    return;
+  }
+
+  sendJson(res, 404, { error: 'Not found' });
+}
+
+const server = http.createServer((req, res) => {
+  handleRequest(req, res).catch((error) => {
+    sendError(res, error, 'Unhandled request error:');
+  });
+});
+
+server.listen(PORT, HOST, () => {
+  log('INFO', `local Bilibili music gateway listening on http://${HOST}:${PORT}`);
+  log('INFO', `public base: ${PUBLIC_BASE_URL || 'derived from request Host header'}`);
+  log('INFO', `token auth: ${API_TOKEN ? 'enabled' : 'disabled (LAN use only)'}`);
+});
+
+function shutdown(signal) {
+  log('INFO', `received ${signal}, shutting down`);
+  server.close(() => process.exit(0));
+  setTimeout(() => process.exit(1), 5000).unref();
+}
+process.on('SIGTERM', () => shutdown('SIGTERM'));
+process.on('SIGINT', () => shutdown('SIGINT'));

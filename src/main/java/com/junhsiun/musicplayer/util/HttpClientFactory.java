@@ -1,0 +1,207 @@
+package com.junhsiun.musicplayer.util;
+
+import com.junhsiun.musicplayer.MusicPlayerMod;
+import com.junhsiun.musicplayer.config.MusicPlayerConfig;
+import com.junhsiun.musicplayer.config.MusicPlayerConfigManager;
+import okhttp3.Dns;
+import okhttp3.OkHttpClient;
+
+import java.net.Inet4Address;
+import java.net.InetAddress;
+import java.net.InetSocketAddress;
+import java.net.Proxy;
+import java.net.ProxySelector;
+import java.net.URI;
+import java.time.Duration;
+import java.util.List;
+import java.util.Locale;
+
+public final class HttpClientFactory {
+    private static final int API_CONNECT_TIMEOUT = 5;
+    private static final int API_READ_TIMEOUT = 10;
+    private static final int BILIBILI_API_CONNECT_TIMEOUT = 10;
+    private static final int BILIBILI_API_READ_TIMEOUT = 30;
+    private static final int BILIBILI_API_CALL_TIMEOUT = 60;
+
+    /** 缓存的 API 客户端，复用连接池，降低重复建连开销。 */
+    private static volatile OkHttpClient cachedApiClient;
+    private static volatile String cachedApiClientConfigKey = "";
+    private static volatile OkHttpClient cachedBilibiliApiClient;
+
+    private HttpClientFactory() {
+    }
+
+    /** 供配置重载时清空缓存的 API 客户端。 */
+    public static void invalidateApiClient() {
+        cachedApiClient = null;
+        cachedApiClientConfigKey = "";
+    }
+
+    public static OkHttpClient create() {
+        return create(false);
+    }
+
+    /**
+     * 供音频流式播放使用：不设置整次请求总超时，否则歌曲播放超过
+     * connectTimeout + readTimeout（默认 30 秒）时 OkHttp 会主动取消响应流。
+     * 连接超时和单次读取超时仍然有效，可及时发现断网或卡死。
+     */
+    public static OkHttpClient createStreaming() {
+        return create(true);
+    }
+
+    private static OkHttpClient create(boolean streaming) {
+        return buildClient(MusicPlayerConfigManager.get(), streaming);
+    }
+
+    static OkHttpClient buildClient(MusicPlayerConfig config, boolean streaming) {
+        OkHttpClient.Builder builder = new OkHttpClient.Builder()
+                .connectTimeout(Duration.ofSeconds(config.connectTimeoutSeconds))
+                .readTimeout(Duration.ofSeconds(config.readTimeoutSeconds))
+                .followRedirects(true)
+                .followSslRedirects(true);
+        if (!streaming) {
+            builder.callTimeout(Duration.ofSeconds(config.connectTimeoutSeconds + config.readTimeoutSeconds));
+        }
+
+        Proxy resolvedProxy = resolveManualProxy(config.proxy);
+        if (resolvedProxy != null) {
+            builder.proxy(resolvedProxy);
+        } else {
+            if (config.useSystemProxy) {
+                System.setProperty("java.net.useSystemProxies", "true");
+            }
+
+            Proxy environmentProxy = resolveEnvironmentProxy();
+            if (environmentProxy != null) {
+                builder.proxy(environmentProxy);
+            } else if (config.useSystemProxy) {
+                builder.proxySelector(ProxySelector.getDefault());
+            }
+        }
+
+        if (config.preferIpv4) {
+            builder.dns(hostname -> {
+                List<InetAddress> all = Dns.SYSTEM.lookup(hostname);
+                List<InetAddress> ipv4 = all.stream().filter(address -> address instanceof Inet4Address).toList();
+                if (!ipv4.isEmpty()) {
+                    return ipv4;
+                }
+                return all;
+            });
+        }
+
+        return builder.build();
+    }
+
+    public static OkHttpClient createApiClient() {
+        MusicPlayerConfig config = MusicPlayerConfigManager.get();
+        String configKey = config.connectTimeoutSeconds + "|" + config.readTimeoutSeconds + "|" + config.proxy + "|" + config.useSystemProxy;
+        OkHttpClient cached = cachedApiClient;
+        if (cached != null && cachedApiClientConfigKey.equals(configKey)) {
+            return cached;
+        }
+        synchronized (HttpClientFactory.class) {
+            cached = cachedApiClient;
+            if (cached != null && cachedApiClientConfigKey.equals(configKey)) {
+                return cached;
+            }
+            OkHttpClient client = buildApiClient(config);
+            cachedApiClient = client;
+            cachedApiClientConfigKey = configKey;
+            return client;
+        }
+    }
+
+    /**
+     * GDStudio 的 Bilibili 接口可能比普通元数据接口慢得多（实测浏览器 12-15 秒）。
+     * 单独放宽读取和整次请求时限，避免在拿到慢响应前被客户端提前取消。
+     * 仅用于短 JSON API 请求，不得用于贯穿整首歌的流式音频响应。
+     */
+    public static OkHttpClient createBilibiliApiClient() {
+        OkHttpClient cached = cachedBilibiliApiClient;
+        if (cached != null) {
+            return cached;
+        }
+        synchronized (HttpClientFactory.class) {
+            cached = cachedBilibiliApiClient;
+            if (cached == null) {
+                cached = new OkHttpClient.Builder()
+                        .connectTimeout(Duration.ofSeconds(BILIBILI_API_CONNECT_TIMEOUT))
+                        .readTimeout(Duration.ofSeconds(BILIBILI_API_READ_TIMEOUT))
+                        .callTimeout(Duration.ofSeconds(BILIBILI_API_CALL_TIMEOUT))
+                        .followRedirects(true)
+                        .followSslRedirects(true)
+                        .build();
+                cachedBilibiliApiClient = cached;
+            }
+            return cached;
+        }
+    }
+
+    private static OkHttpClient buildApiClient(MusicPlayerConfig config) {
+        return new OkHttpClient.Builder()
+                .connectTimeout(Duration.ofSeconds(Math.min(config.connectTimeoutSeconds, API_CONNECT_TIMEOUT)))
+                .readTimeout(Duration.ofSeconds(Math.min(config.readTimeoutSeconds, API_READ_TIMEOUT)))
+                .callTimeout(Duration.ofSeconds(Math.min(config.connectTimeoutSeconds + config.readTimeoutSeconds, API_CONNECT_TIMEOUT + API_READ_TIMEOUT)))
+                .followRedirects(true)
+                .followSslRedirects(true)
+                .build();
+    }
+
+    private static Proxy resolveManualProxy(String value) {
+        if (value == null || value.isBlank()) {
+            return null;
+        }
+
+        Proxy proxy = parseProxy(value.trim());
+        if (proxy == null) {
+            MusicPlayerMod.LOGGER.warn("无效的代理格式，应为 host:port 或 http://host:port，当前值: {}", value);
+        }
+        return proxy;
+    }
+
+    private static Proxy resolveEnvironmentProxy() {
+        for (String key : List.of("HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy", "ALL_PROXY", "all_proxy")) {
+            String value = System.getenv(key);
+            if (value == null || value.isBlank()) {
+                continue;
+            }
+
+            Proxy proxy = parseProxy(value.trim());
+            if (proxy != null) {
+                return proxy;
+            }
+        }
+        return null;
+    }
+
+    private static Proxy parseProxy(String value) {
+        try {
+            if (value.contains("://")) {
+                URI uri = URI.create(value);
+                if (uri.getHost() == null || uri.getPort() <= 0) {
+                    return null;
+                }
+                Proxy.Type type = uri.getScheme() != null
+                        && uri.getScheme().toLowerCase(Locale.ROOT).startsWith("socks")
+                        ? Proxy.Type.SOCKS
+                        : Proxy.Type.HTTP;
+                return new Proxy(type, new InetSocketAddress(uri.getHost(), uri.getPort()));
+            }
+
+            String[] parts = value.split(":");
+            if (parts.length != 2) {
+                return null;
+            }
+
+            int port = Integer.parseInt(parts[1]);
+            return new Proxy(Proxy.Type.HTTP, new InetSocketAddress(parts[0], port));
+        } catch (NumberFormatException exception) {
+            MusicPlayerMod.LOGGER.warn("代理地址端口号无效: {}", value);
+            return null;
+        } catch (IllegalArgumentException exception) {
+            return null;
+        }
+    }
+}
