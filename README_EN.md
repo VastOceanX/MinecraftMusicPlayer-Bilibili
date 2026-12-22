@@ -164,3 +164,10 @@ Config values are changed via `/music config set <key> <value>`.
 This repository is a modified version of [xjuunn/MinecraftMusicPlayer](https://github.com/xjuunn/MinecraftMusicPlayer), originally written by junhsiun. This fork adds Bilibili search, direct BV requests, pagination, streaming AAC decoding, a configurable gateway, and a local Docker gateway. See [CHANGELOG.md](CHANGELOG.md).
 
 The upstream LICENSE file is CC0 1.0 Universal, while the upstream README and fabric.mod.json also mention MIT. This package retains the upstream license and attribution; check the upstream repository for the authoritative grant before redistribution. See [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) for third-party components. No audio or music files are included.
+
+
+## AI Assistance
+
+This fork was initiated and is maintained by VastOceanX. Feature requirements, design decisions, deployment testing, and release decisions were made and verified by the maintainer.
+
+The implementation and troubleshooting of the Bilibili source, streaming AAC decoding, local gateway, deployment configuration, and related documentation were completed with assistance from the DeepSeek AI coding assistant under the maintainer's direction. The AI tool does not assume maintenance, copyright, or compliance responsibility for the project; that responsibility remains with the repository maintainer.
