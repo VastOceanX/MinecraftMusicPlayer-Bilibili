@@ -2,6 +2,12 @@
 
 本仓库是基于 [xjuunn/MinecraftMusicPlayer](https://github.com/xjuunn/MinecraftMusicPlayer) 的修改版，以下仅记录修改版新增的内容。
 
+## 2.3.1
+
+- 修正 README 和项目说明中误写的 Minecraft 26.2、Fabric Loader 0.19.3、Fabric API 0.154.2+26.2，统一为实际使用的 Minecraft 26.3、Loader 0.19.5、Fabric API 0.161.0+26.3。
+- 更新 `fabric.mod.json` 的来源仓库地址为原项目 `https://github.com/xjuunn/MinecraftMusicPlayer`。
+- 本版本仅修正文档与元数据，不改变游戏功能。
+
 ## 2.3.0
 
 - Bilibili 搜索与点歌：新增 `/music bili <关键词>`，结果可点击点歌。
