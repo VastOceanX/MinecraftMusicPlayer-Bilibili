@@ -1,6 +1,6 @@
 {
   "name": "local-bilibili-music-gateway",
-  "version": "0.1.1",
+  "version": "0.1.2",
   "private": true,
   "description": "Local HTTP gateway for Bilibili search and audio streaming, built on bilibili-music-api 0.2.2",
   "main": "server.cjs",

@@ -3,12 +3,17 @@
   "id": "musicplayer",
   "version": "${version}",
   "name": "Minecraft Music Player",
-  "description": "Client-assisted music playback for Fabric servers with NetEase search, queue and vote skip.",
+  "description": "Client-assisted music playback for Fabric servers with NetEase and Bilibili search, streaming AAC, queue and vote skip.",
   "authors": [
-    "junhsiun"
+    "junhsiun",
+    "VastOceanX"
+  ],
+  "contributors": [
+    "DeepSeek AI assistant"
   ],
   "contact": {
-    "sources": "https://github.com/xjuunn/MinecraftMusicPlayer"
+    "sources": "https://github.com/VastOceanX/MinecraftMusicPlayer-Bilibili",
+    "issues": "https://github.com/VastOceanX/MinecraftMusicPlayer-Bilibili/issues"
   },
   "license": "MIT",
   "icon": "assets/musicplayer/icon.png",

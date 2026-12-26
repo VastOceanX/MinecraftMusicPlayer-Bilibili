@@ -170,34 +170,56 @@ function qualityFromName(raw) {
   throw httpError(400, 'quality must be low, standard, or high');
 }
 
-async function resolveMedia(bvid, quality, refresh) {
-  const cacheKey = `${bvid}:${quality}`;
+// B站部分视频只有 low/standard 音轨，没有 high。请求高档失败时逐级降档，
+// 并把实际命中的档位随媒体信息返回，避免生成一个指向不存在音轨的 streamUrl。
+const QUALITY_FALLBACKS = {
+  high: ['high', 'standard', 'low'],
+  standard: ['standard', 'low'],
+  low: ['low'],
+};
+
+async function resolveMedia(bvid, requestedQuality, refresh) {
+  const cacheKey = `${bvid}:${requestedQuality}`;
   if (!refresh) {
     const cached = cacheGet(mediaCache, cacheKey);
     if (cached) return cached;
   }
   const media = await coalesce(`media:${cacheKey}`, async () => {
-    const source = await withTimeout(
-      bilibiliMusic.getMediaSource({ bvid }, quality),
-      RESOLVE_TIMEOUT_MS,
-      'Bilibili audio URL resolution timed out',
-    );
-    if (!source || typeof source.url !== 'string' || !source.url) {
-      throw httpError(502, 'Bilibili did not return an audio URL');
-    }
-    const parsed = new URL(source.url);
-    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
-      throw httpError(502, 'Bilibili returned an unsupported audio URL');
-    }
-    const headers = {};
-    for (const [key, value] of Object.entries(source.headers || {})) {
-      if (typeof value === 'string' || typeof value === 'number') {
-        headers[key.toLowerCase()] = String(value);
+    const candidates = QUALITY_FALLBACKS[requestedQuality] || [requestedQuality];
+    let lastError;
+    for (const quality of candidates) {
+      try {
+        const source = await withTimeout(
+          bilibiliMusic.getMediaSource({ bvid }, quality),
+          RESOLVE_TIMEOUT_MS,
+          'Bilibili audio URL resolution timed out',
+        );
+        if (!source || typeof source.url !== 'string' || !source.url) {
+          throw httpError(502, 'Bilibili did not return an audio URL for this quality');
+        }
+        const parsed = new URL(source.url);
+        if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+          throw httpError(502, 'Bilibili returned an unsupported audio URL');
+        }
+        const headers = {};
+        for (const [key, value] of Object.entries(source.headers || {})) {
+          if (typeof value === 'string' || typeof value === 'number') {
+            headers[key.toLowerCase()] = String(value);
+          }
+        }
+        const media = { url: parsed.toString(), headers, quality };
+        cacheSet(mediaCache, cacheKey, media, MEDIA_CACHE_TTL_MS);
+        if (quality !== requestedQuality) {
+          log('INFO', `bvid=${bvid} has no ${requestedQuality} audio; fell back to ${quality}`);
+        }
+        log('INFO', `resolved bvid=${bvid} requested=${requestedQuality} quality=${quality} cdn=${parsed.hostname}`);
+        return media;
+      } catch (error) {
+        lastError = error;
+        log('WARN', `audio resolution failed for bvid=${bvid} quality=${quality}:`, error && error.message ? error.message : String(error));
       }
     }
-    cacheSet(mediaCache, cacheKey, { url: parsed.toString(), headers }, MEDIA_CACHE_TTL_MS);
-    log('INFO', `resolved bvid=${bvid} quality=${quality} cdn=${parsed.hostname}`);
-    return { url: parsed.toString(), headers };
+    throw lastError || httpError(502, 'Bilibili did not return an audio URL');
   });
   return media;
 }
@@ -403,10 +425,11 @@ async function handleRequest(req, res) {
       }
       const quality = qualityFromBr(urlObj.searchParams.get('br'));
       try {
-        await resolveMedia(id, quality, false);
+        const media = await resolveMedia(id, quality, false);
+        const actualQuality = media.quality || quality;
         sendJson(res, 200, {
-          url: buildStreamUrl(req, id, quality),
-          br: QUALITY_BR[quality],
+          url: buildStreamUrl(req, id, actualQuality),
+          br: QUALITY_BR[actualQuality],
           size: 0,
           from: 'local-bilibili',
         });
@@ -440,9 +463,16 @@ async function handleRequest(req, res) {
       return;
     }
     try {
-      const quality = qualityFromName(urlObj.searchParams.get('quality') || 'standard');
-      const media = await resolveMedia(bvid, quality, false);
-      sendJson(res, 200, { bvid, quality, streamUrl: buildStreamUrl(req, bvid, quality), upstreamHost: new URL(media.url).hostname });
+      const requestedQuality = qualityFromName(urlObj.searchParams.get('quality') || 'standard');
+      const media = await resolveMedia(bvid, requestedQuality, false);
+      const actualQuality = media.quality || requestedQuality;
+      sendJson(res, 200, {
+        bvid,
+        quality: actualQuality,
+        requestedQuality,
+        streamUrl: buildStreamUrl(req, bvid, actualQuality),
+        upstreamHost: new URL(media.url).hostname,
+      });
     } catch (error) {
       sendError(res, error, 'Resolve API failed:');
     }
