@@ -5,6 +5,7 @@ import com.junhsiun.musicplayer.config.MusicPlayerConfig;
 import com.junhsiun.musicplayer.config.MusicPlayerConfigManager;
 import okhttp3.Dns;
 import okhttp3.OkHttpClient;
+import okhttp3.Protocol;
 
 import java.net.Inet4Address;
 import java.net.InetAddress;
@@ -62,6 +63,10 @@ public final class HttpClientFactory {
                 .followSslRedirects(true);
         if (!streaming) {
             builder.callTimeout(Duration.ofSeconds(config.connectTimeoutSeconds + config.readTimeoutSeconds));
+        } else {
+            // 部分内网穿透/反向代理会重置持续时间较长的 HTTP/2 流（INTERNAL_ERROR）。
+            // 音频流改用更通用的 HTTP/1.1，普通 API 仍可使用 HTTP/2。
+            builder.protocols(List.of(Protocol.HTTP_1_1));
         }
 
         Proxy resolvedProxy = resolveManualProxy(config.proxy);

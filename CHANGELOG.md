@@ -2,6 +2,12 @@
 
 本仓库是基于 [xjuunn/MinecraftMusicPlayer](https://github.com/xjuunn/MinecraftMusicPlayer) 的修改版，以下仅记录修改版新增的内容。
 
+## 2.3.2
+
+- 音频流客户端改用 HTTP/1.1，避免部分内网穿透/反向代理重置长时 HTTP/2 流。
+- 配套网关 `0.1.1`：修复下游播放背压时 B站上游连接被 30 秒空闲超时误断开的问题。
+- 网关遇到 B站 CDN 的 HTTP 403/404/410/429 或 5xx 时，首次会刷新解析并重试。
+
 ## 2.3.1
 
 - 修正 README 和项目说明中误写的 Minecraft 26.2、Fabric Loader 0.19.3、Fabric API 0.154.2+26.2，统一为实际使用的 Minecraft 26.3、Loader 0.19.5、Fabric API 0.161.0+26.3。

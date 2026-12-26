@@ -19,6 +19,8 @@ const PORT = envInt('PORT', 8080, 1, 65535);
 const HOST = process.env.HOST || '0.0.0.0';
 const SEARCH_TIMEOUT_MS = envInt('SEARCH_TIMEOUT_MS', 15000, 1000, 120000);
 const RESOLVE_TIMEOUT_MS = envInt('RESOLVE_TIMEOUT_MS', 30000, 1000, 120000);
+// 只限制等待 B站 CDN 返回响应头的时间；进入响应体转发后必须关闭此超时。
+// 否则播放器按实时速度消费、下游缓冲形成背压时，空闲的 B站上游连接会被误杀。
 const UPSTREAM_STREAM_TIMEOUT_MS = envInt('UPSTREAM_STREAM_TIMEOUT_MS', 30000, 1000, 300000);
 const SEARCH_CACHE_TTL_MS = envInt('SEARCH_CACHE_TTL_MS', 300000, 0, 3600000);
 const MEDIA_CACHE_TTL_MS = envInt('MEDIA_CACHE_TTL_MS', 120000, 0, 1800000);
@@ -275,6 +277,10 @@ function requestUpstream(url, headers, redirectsLeft = 3) {
   return new Promise((resolve, reject) => {
     const transport = url.protocol === 'https:' ? https : http;
     const upstreamReq = transport.request(url, { method: 'GET', headers }, (upstreamRes) => {
+      // 已拿到响应头：后续音频传输可能持续数分钟，且会因播放器背压而暂停读取，
+      // 不能继续用收到响应头之前的 30 秒空闲超时。
+      upstreamReq.setTimeout(0);
+      if (upstreamReq.socket) upstreamReq.socket.setTimeout(0);
       const location = upstreamRes.headers.location;
       if (location && [301, 302, 303, 307, 308].includes(upstreamRes.statusCode)) {
         upstreamRes.resume();
@@ -313,7 +319,7 @@ async function proxyAudio(req, res, bvid, quality) {
 
     const { upstreamReq, upstreamRes } = await requestUpstream(new URL(media.url), headers);
     const statusCode = upstreamRes.statusCode || 502;
-    if (attempt === 0 && [403, 404, 410].includes(statusCode)) {
+    if (attempt === 0 && ([403, 404, 410, 429].includes(statusCode) || statusCode >= 500)) {
       upstreamRes.resume();
       mediaCache.delete(`${bvid}:${quality}`);
       log('WARN', `audio CDN returned ${statusCode}, refreshing bvid=${bvid}`);

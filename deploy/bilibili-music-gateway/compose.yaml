@@ -3,7 +3,7 @@ services:
     build:
       context: .
       dockerfile: Dockerfile
-    image: local/bilibili-music-gateway:0.2.2
+    image: local/bilibili-music-gateway:0.1.1
     container_name: bilibili-music-gateway
     restart: unless-stopped
     init: true

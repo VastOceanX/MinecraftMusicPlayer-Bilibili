@@ -2,9 +2,13 @@ package com.junhsiun.musicplayer.util;
 
 import com.junhsiun.musicplayer.config.MusicPlayerConfig;
 import okhttp3.OkHttpClient;
+import okhttp3.Protocol;
 import org.junit.jupiter.api.Test;
 
+import java.util.List;
+
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 
 class HttpClientFactoryTest {
     @Test
@@ -21,6 +25,8 @@ class HttpClientFactoryTest {
         assertEquals(10_000, streaming.connectTimeoutMillis());
         assertEquals(20_000, streaming.readTimeoutMillis());
         assertEquals(30_000, regular.callTimeoutMillis());
+        assertEquals(List.of(Protocol.HTTP_1_1), streaming.protocols());
+        assertFalse(regular.protocols().equals(List.of(Protocol.HTTP_1_1)));
     }
 
     @Test

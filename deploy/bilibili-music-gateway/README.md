@@ -177,6 +177,7 @@ Windows PowerShell 5 的 `curl` 是 `Invoke-WebRequest` 的别名，应写 `curl
 
 - 默认无鉴权，只适合可信局域网。不要直接映射到公网；如需 Token，可在 `.env` 设置 `BILI_API_TOKEN`，但当前模组尚未适配额外请求头，需要下一步一起调整。
 - 只接受合法 BV 号，不接受任意 URL，避免变成开放代理。
+- 音质档位为 `high` 时单个文件更大（常见约 6–12 MB）。音频流会按播放速度持续传输，`UPSTREAM_STREAM_TIMEOUT_MS` 只用于等待 B站返回响应头，不会按整首歌的时长计时；客户端遇到上游 5xx 时会刷新解析并重试一次。
 - 没有使用 `bilibili-music-api` 自带的 `download()`：它会把 `.m4s` 保存成 `.mp3`。本服务只读上游返回的 URL 并代理流。
 - 不使用 `super` 档位，因为该包在只有三条音轨的视频上会越界报错；本服务将 `super` 降为 `high`。
 - `bilibili-music-api` 未登录，无法保证会员、版权受限、付费或高音质视频可播放；B 站接口变化也可能导致失效。
