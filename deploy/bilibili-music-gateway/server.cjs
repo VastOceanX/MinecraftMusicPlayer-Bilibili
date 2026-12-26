@@ -4,6 +4,7 @@ const http = require('node:http');
 const https = require('node:https');
 const { URL } = require('node:url');
 const bilibiliMusic = require('bilibili-music-api');
+const GATEWAY_VERSION = require('./package.json').version;
 
 function envInt(name, fallback, min, max) {
   const raw = process.env[name];
@@ -41,6 +42,7 @@ if (process.env.PUBLIC_BASE_URL) {
 const searchCache = new Map();
 const mediaCache = new Map();
 const inflight = new Map();
+let nextStreamLogId = 0;
 
 function httpError(statusCode, message) {
   const error = new Error(message);
@@ -333,18 +335,47 @@ function requestUpstream(url, headers, redirectsLeft = 3) {
   });
 }
 
+function newStreamLogId() {
+  nextStreamLogId = nextStreamLogId >= Number.MAX_SAFE_INTEGER ? 1 : nextStreamLogId + 1;
+  return `s${nextStreamLogId}`;
+}
+
+function errorSummary(error) {
+  const code = error && error.code ? ` code=${error.code}` : '';
+  const message = error && error.message ? error.message : String(error);
+  return `${code} message=${JSON.stringify(String(message).replace(/\s+/g, ' '))}`.trim();
+}
+
 async function proxyAudio(req, res, bvid, quality) {
+  const streamId = newStreamLogId();
+  const requestStartedAt = Date.now();
+  const range = req.headers.range ? String(req.headers.range) : 'full';
+  const elapsedMs = () => Date.now() - requestStartedAt;
+  log('INFO', `stream open id=${streamId} bvid=${bvid} quality=${quality} range=${JSON.stringify(range)}`);
   for (let attempt = 0; attempt < 2; attempt += 1) {
-    const media = await resolveMedia(bvid, quality, attempt > 0);
+    let media;
+    try {
+      media = await resolveMedia(bvid, quality, attempt > 0);
+    } catch (error) {
+      log('WARN', `stream resolve-failed id=${streamId} bvid=${bvid} attempt=${attempt + 1} elapsedMs=${elapsedMs()}`, errorSummary(error));
+      throw error;
+    }
     const headers = upstreamHeaders(media);
     if (req.headers.range) headers.range = req.headers.range;
 
-    const { upstreamReq, upstreamRes } = await requestUpstream(new URL(media.url), headers);
+    let upstreamReq;
+    let upstreamRes;
+    try {
+      ({ upstreamReq, upstreamRes } = await requestUpstream(new URL(media.url), headers));
+    } catch (error) {
+      log('WARN', `stream upstream-open-failed id=${streamId} bvid=${bvid} attempt=${attempt + 1} elapsedMs=${elapsedMs()}`, errorSummary(error));
+      throw error;
+    }
     const statusCode = upstreamRes.statusCode || 502;
     if (attempt === 0 && ([403, 404, 410, 429].includes(statusCode) || statusCode >= 500)) {
       upstreamRes.resume();
       mediaCache.delete(`${bvid}:${quality}`);
-      log('WARN', `audio CDN returned ${statusCode}, refreshing bvid=${bvid}`);
+      log('WARN', `stream retry id=${streamId} bvid=${bvid} attempt=${attempt + 1} status=${statusCode} elapsedMs=${elapsedMs()}`);
       continue;
     }
 
@@ -356,15 +387,52 @@ async function proxyAudio(req, res, bvid, quality) {
     if (req.method === 'HEAD') {
       upstreamRes.resume();
       res.end();
+      log('INFO', `stream head id=${streamId} bvid=${bvid} status=${statusCode} elapsedMs=${elapsedMs()}`);
       return;
     }
 
-    const abortUpstream = () => {
-      if (!res.writableEnded) upstreamReq.destroy();
+    const state = {
+      upstreamBytes: 0,
+      upstreamFailed: false,
+      downstreamClosedEarly: false,
     };
-    res.once('close', abortUpstream);
-    upstreamRes.once('error', () => res.destroy());
-    res.once('finish', () => res.off('close', abortUpstream));
+    const upstreamHost = new URL(media.url).hostname;
+    log('INFO', `stream start id=${streamId} bvid=${bvid} attempt=${attempt + 1} status=${statusCode} upstream=${upstreamHost} contentLength=${responseHeaders['content-length'] || 'unknown'} contentRange=${JSON.stringify(responseHeaders['content-range'] || '')} elapsedMs=${elapsedMs()}`);
+    upstreamRes.on('data', (chunk) => {
+      state.upstreamBytes += chunk.length;
+    });
+    upstreamRes.once('end', () => {
+      log('INFO', `stream upstream-end id=${streamId} bvid=${bvid} upstreamBytes=${state.upstreamBytes} complete=${upstreamRes.complete} elapsedMs=${elapsedMs()}`);
+    });
+    upstreamRes.once('aborted', () => {
+      if (state.downstreamClosedEarly) return;
+      state.upstreamFailed = true;
+      log('WARN', `stream upstream-aborted id=${streamId} bvid=${bvid} upstreamBytes=${state.upstreamBytes} complete=${upstreamRes.complete} elapsedMs=${elapsedMs()}`);
+    });
+    upstreamRes.once('error', (error) => {
+      if (state.downstreamClosedEarly) {
+        res.destroy();
+        return;
+      }
+      state.upstreamFailed = true;
+      log('WARN', `stream upstream-error id=${streamId} bvid=${bvid} upstreamBytes=${state.upstreamBytes} elapsedMs=${elapsedMs()}`, errorSummary(error));
+      res.destroy();
+    });
+    upstreamReq.once('error', (error) => {
+      if (state.downstreamClosedEarly) return;
+      state.upstreamFailed = true;
+      log('WARN', `stream upstream-request-error id=${streamId} bvid=${bvid} upstreamBytes=${state.upstreamBytes} elapsedMs=${elapsedMs()}`, errorSummary(error));
+    });
+    res.once('finish', () => {
+      log('INFO', `stream completed id=${streamId} bvid=${bvid} upstreamBytes=${state.upstreamBytes} upstreamComplete=${upstreamRes.complete} elapsedMs=${elapsedMs()}`);
+    });
+    res.once('close', () => {
+      if (!res.writableFinished) {
+        state.downstreamClosedEarly = true;
+        log('INFO', `stream closed-early id=${streamId} bvid=${bvid} upstreamBytes=${state.upstreamBytes} upstreamComplete=${upstreamRes.complete} upstreamFailed=${state.upstreamFailed} elapsedMs=${elapsedMs()}`);
+      }
+      if (!res.writableEnded) upstreamReq.destroy();
+    });
     upstreamRes.pipe(res);
     return;
   }
@@ -511,7 +579,7 @@ const server = http.createServer((req, res) => {
 });
 
 server.listen(PORT, HOST, () => {
-  log('INFO', `local Bilibili music gateway listening on http://${HOST}:${PORT}`);
+  log('INFO', `local Bilibili music gateway version=${GATEWAY_VERSION} pid=${process.pid} node=${process.version} listening on http://${HOST}:${PORT}`);
   log('INFO', `public base: ${PUBLIC_BASE_URL || 'derived from request Host header'}`);
   log('INFO', `token auth: ${API_TOKEN ? 'enabled' : 'disabled (LAN use only)'}`);
 });

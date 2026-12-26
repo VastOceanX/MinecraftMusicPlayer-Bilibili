@@ -119,6 +119,22 @@ docker compose up -d --build
 docker image prune -f
 ```
 
+## 音频流诊断日志
+
+从网关 `0.1.3` 起，启动日志包含 `version`、`pid` 和 Node.js 版本；每条 `/stream/` 音频请求会生成一个 `id=sN`，同一次请求的所有事件共用该 ID。所有时间为 UTC，换成北京时间加 8 小时。
+
+排查时执行 `docker compose logs -f --tail=200`，重点看同一个 `id` 的事件顺序：
+
+- `stream open`：收到播放器请求，带 `bvid`、实际 `quality` 和 `range`。
+- `stream start`：已经连上 B站 CDN，记录 `status`、`upstream`、`contentLength`、`contentRange`。
+- `stream upstream-end`：已完整读取上游；`complete=true` 且 `upstreamBytes` 等于 `contentLength` 表示正常。
+- `stream completed`：已把完整响应交给下游。
+- `stream upstream-aborted` / `stream upstream-error` / `stream upstream-request-error`：B站 CDN 侧提前断开或出错，带已读 `upstreamBytes`。
+- `stream closed-early`：下游响应未完成就关闭。若前面没有上游错误，通常是客户端主动停止、切歌或客户端到网关之间断开；若有上游错误，则说明网关把上游失败传导给了下游。
+- `stream retry` / `stream resolve-failed` / `stream upstream-open-failed`：档次重试、解析失败或连上游失败。
+
+`upstreamBytes` 是网关从 B站 CDN 读到的响应体字节数（不含 HTTP 头）。因播放器背压，上游可能提前读满缓冲区；比较它和 `contentLength`、以及 `complete` 判断是否完整。
+
 ## 接口
 
 ### 原生接口
