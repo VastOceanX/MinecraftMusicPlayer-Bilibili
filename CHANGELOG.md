@@ -2,10 +2,15 @@
 
 本仓库是基于 [xjuunn/MinecraftMusicPlayer](https://github.com/xjuunn/MinecraftMusicPlayer) 的修改版，以下仅记录修改版新增的内容。
 
+## 2.3.4
+
+- 更正作者归属：GitHub 账号 `xjuunn`（显示名 Junhsiun）与旧版源码署名 `junhsiun` 是同一位原作者；`authors` 现为 `xjuunn`、`VastOceanX`。
+- 产物前缀改为 `minecraft-music-player-bilibili`，本版主 jar 为 `minecraft-music-player-bilibili-2.3.4-fabricmc26.3.jar`。
+
 ## 2.3.3
 
 - 修复部分视频只有 low/standard、没有 high 音轨时网关返回空链接的问题；配套网关 `0.1.2` 按 high → standard → low 自动降档，并返回实际档位。
-- 模组元数据 `authors` 增加维护者 `VastOceanX`（保留原作者 `junhsiun`），`contributors` 标注 `DeepSeek AI assistant`，来源与问题反馈链接改为修改版仓库，描述补充 Bilibili 与流式 AAC。
+- 模组元数据 `authors` 增加维护者 `VastOceanX`，`contributors` 标注 `DeepSeek AI assistant`，来源与问题反馈链接改为修改版仓库，描述补充 Bilibili 与流式 AAC。
 
 ## 2.3.2
 

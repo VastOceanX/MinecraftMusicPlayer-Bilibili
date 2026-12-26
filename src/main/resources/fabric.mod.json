@@ -5,7 +5,7 @@
   "name": "Minecraft Music Player",
   "description": "Client-assisted music playback for Fabric servers with NetEase and Bilibili search, streaming AAC, queue and vote skip.",
   "authors": [
-    "junhsiun",
+    "xjuunn",
     "VastOceanX"
   ],
   "contributors": [

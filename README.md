@@ -173,7 +173,7 @@ Bilibili 接口默认使用 GD 音乐台，也可以指向字段兼容的自建�
 
 ## 来源与许可
 
-本仓库是基于 [xjuunn/MinecraftMusicPlayer](https://github.com/xjuunn/MinecraftMusicPlayer) 的修改版，原作者为 junhsiun。本修改版新增了 Bilibili 搜索、手动 BV 点歌、翻页、AAC 流式解码、可配置网关和本地 Docker 网关等，详见 [CHANGELOG.md](CHANGELOG.md)。
+本仓库是基于 [xjuunn/MinecraftMusicPlayer](https://github.com/xjuunn/MinecraftMusicPlayer) 的修改版，原作者是 GitHub 账号 `xjuunn`（显示名 Junhsiun；旧版源码和包名中的 `junhsiun` 是同一人的历史标识）。本修改版新增了 Bilibili 搜索、手动 BV 点歌、翻页、AAC 流式解码、可配置网关和本地 Docker 网关等，详见 [CHANGELOG.md](CHANGELOG.md)。
 
 原仓库的 LICENSE 文件采用 CC0 1.0 Universal，原仓库 README 与 fabric.mod.json 同时标注了 MIT。本包保留原许可证和原作者署名；如用于公开再发布，请以原仓库实际授权说明为准。第三方组件声明见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。本项目不包含音频或音乐文件，在线内容的版权归各权利人所有。
 
